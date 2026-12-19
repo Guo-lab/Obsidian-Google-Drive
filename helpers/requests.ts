@@ -186,3 +186,33 @@ export const refreshAccessToken = async (
 	}
 	return;
 };
+
+export const sendUploadRequest = async (
+	t: ObsidianGoogleDrive,
+	upload: import("./resumable-upload").UploadRequest,
+): Promise<import("./resumable-upload").UploadResponse> => {
+	const url = new URL(upload.url);
+	if (url.protocol !== "https:" || url.username || url.password || url.port ||
+		!(url.hostname === "googleapis.com" || url.hostname.endsWith(".googleapis.com"))) {
+		throw new Error("Unexpected upload host");
+	}
+	if (!t.accessToken.token || t.accessToken.expiresAt - Date.now() < 60_000) {
+		if (!(await refreshAccessToken(t))) throw new Error("Google Drive access token unavailable");
+	}
+	if (!t.accessToken.token) throw new Error("Google Drive access token unavailable");
+	const result = await requestUrl({
+		url: url.toString(),
+		method: upload.method,
+		headers: { ...upload.headers, Authorization: `Bearer ${t.accessToken.token}` },
+		contentType: upload.contentType,
+		body: upload.body,
+		throw: false,
+	});
+	return {
+		status: result.status,
+		headers: result.headers,
+		json: upload.method === "PUT" && (result.status === 200 || result.status === 201)
+			? result.json as { id?: string }
+			: undefined,
+	};
+};

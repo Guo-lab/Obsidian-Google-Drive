@@ -1,3 +1,4 @@
+import type { PendingUpload } from './helpers/durable-upload';
 import { openIgnoreEditor } from './helpers/ignore-editor';
 import { checkpointIgnoreRules, isSyncIgnored, canDeleteSyncPath, IGNORE_FILE } from './helpers/sync-ignore';
 import { checkConnection, getDriveClient } from './helpers/drive';
@@ -25,6 +26,7 @@ interface PluginSettings {
 	accessTokenUrl: string;
 	autoPush: boolean;
 	operations: Record<string, 'create' | 'delete' | 'modify'>;
+	pendingUploads: Record<string, PendingUpload>;
 	driveIdToPath: Record<string, string>;
 	rootFolderId: string;
 	lastSyncedAt: number;
@@ -39,6 +41,7 @@ const DEFAULT_SETTINGS: PluginSettings = {
 	accessTokenUrl: '',
 	autoPush: false,
 	operations: {},
+	pendingUploads: {},
 	driveIdToPath: {},
 	rootFolderId: '',
 	lastSyncedAt: 0,
@@ -55,6 +58,7 @@ export default class ObsidianGoogleDrive extends Plugin {
 	drive = getDriveClient(this);
 	ribbonIcon!: HTMLElement;
 	syncing!: boolean;
+	pushChangedPaths?: Set<string>;
 	activeSyncNotice?: Notice;
 	lastSyncError?: string;
 	autoPushTimer?: number;
@@ -195,6 +199,7 @@ export default class ObsidianGoogleDrive extends Plugin {
 
 	handleCreate(file: TAbstractFile) {
 		if (isSyncIgnored(this, file.path, file instanceof TFolder)) return;
+		this.pushChangedPaths?.add(file.path);
 		if (this.settings.operations[file.path] === 'delete') {
 			if (file instanceof TFile) {
 				this.settings.operations[file.path] = 'modify';
@@ -216,6 +221,7 @@ export default class ObsidianGoogleDrive extends Plugin {
 
 	handleDelete(file: TAbstractFile) {
 		if (isSyncIgnored(this, file.path, file instanceof TFolder)) return;
+		this.pushChangedPaths?.add(file.path);
 		if (this.settings.operations[file.path] === 'create') {
 			delete this.settings.operations[file.path];
 		} else if (!file.path.includes('"')) {
@@ -227,6 +233,7 @@ export default class ObsidianGoogleDrive extends Plugin {
 
 	handleModify(file: TAbstractFile) {
 		if (isSyncIgnored(this, file.path, file instanceof TFolder)) return;
+		this.pushChangedPaths?.add(file.path);
 		const operation = this.settings.operations[file.path];
 		if (operation === 'create' || operation === 'modify') {
 			this.scheduleAutoPush();

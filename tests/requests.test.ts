@@ -14,7 +14,7 @@ vi.mock('obsidian', () => ({
 	requestUrl: mocks.requestUrl,
 }));
 
-import { getDriveAgent, refreshAccessToken } from '../helpers/requests';
+import { getDriveAgent, refreshAccessToken, sendUploadRequest } from '../helpers/requests';
 
 const response = (status: number, json: unknown = {}, text = '') => ({
 	status,
@@ -169,4 +169,32 @@ describe('getDriveAgent', () => {
 			}),
 		);
 	});
+});
+
+describe("sendUploadRequest", () => {
+	beforeEach(() => mocks.requestUrl.mockReset());
+	it("refreshes a missing access token before resuming", async () => {
+		const plugin = createPlugin();
+		mocks.requestUrl.mockResolvedValueOnce(response(200, { access_token: "new-token", expires_in: 3600 }));
+		mocks.requestUrl.mockResolvedValueOnce({ ...response(308), headers: { range: "bytes=0-9" } });
+		const result = await sendUploadRequest(plugin as never, { url: "https://www.googleapis.com/upload/drive/v3/files", method: "PUT", headers: {}, contentType: "application/octet-stream", body: new ArrayBuffer(0) });
+		expect(result.status).toBe(308);
+		expect(result.headers.range).toBe("bytes=0-9");
+		expect(mocks.requestUrl).toHaveBeenCalledTimes(2);
+		expect((mocks.requestUrl.mock.calls[1]![0] as { headers: Record<string, string> }).headers.Authorization).toBe("Bearer new-token");
+	});
+	it("does not send to an untrusted host", async () => {
+		const plugin = createPlugin();
+		await expect(sendUploadRequest(plugin as never, { url: "https://example.com/upload", method: "PUT", headers: {}, contentType: "application/octet-stream", body: new ArrayBuffer(0) })).rejects.toThrow("Unexpected upload host");
+		expect(mocks.requestUrl).not.toHaveBeenCalled();
+	});
+});
+
+it("does not upload when token refresh fails", async () => {
+	mocks.requestUrl.mockReset();
+	const plugin = createPlugin();
+	plugin.accessToken = { token: "expired", expiresAt: 0 };
+	mocks.requestUrl.mockResolvedValueOnce(response(500));
+	await expect(sendUploadRequest(plugin as never, { url: "https://www.googleapis.com/upload/drive/v3/files", method: "PUT", headers: {}, contentType: "application/octet-stream", body: new ArrayBuffer(0) })).rejects.toThrow("Google Drive access token unavailable");
+	expect(mocks.requestUrl).toHaveBeenCalledTimes(1);
 });

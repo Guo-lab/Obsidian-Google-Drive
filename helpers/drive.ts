@@ -392,6 +392,11 @@ export const getDriveClient = (t: ObsidianGoogleDrive) => {
 	const getFile = (id: string) =>
 		drive.get(`drive/v3/files/${id}?alt=media&acknowledgeAbuse=true`);
 
+	const getChecksum = async (id: string) => {
+		const result = await drive.get(`drive/v3/files/${encodeURIComponent(id)}?fields=md5Checksum`).json<{ md5Checksum?: string }>();
+		return result?.md5Checksum;
+	};
+
 	const getFileMetadata = (id: string) =>
 		drive.get(`drive/v3/files/${id}`).json<FileMetadata>();
 
@@ -591,6 +596,7 @@ export const getDriveClient = (t: ObsidianGoogleDrive) => {
 		deleteFile,
 		getFile,
 		getFileMetadata,
+		getChecksum,
 		idFromPath,
 		idsFromPaths,
 		getChangesStartToken,

@@ -106,3 +106,8 @@ Privacy Policy: [https://ogd.richardxiong.com/privacy](https://ogd.richardxiong.
 
 > [!NOTE]
 > This fork supports per-device sync exclusion rules. See [Sync exclusions](SYNC-EXCLUSIONS.md) for syntax and behavior.
+
+> [!NOTE]
+> **Large-file uploads (experimental).** On desktop file-system vaults, files at or above 24 MiB use Drive resumable uploads in chunks up to 100 MiB. The local MD5 is compared with Drive checksum before completion. Smaller files and mobile use the existing upload path.
+>
+> Pending session information is saved locally for retries. If the source changes, a session expires, or verification fails, pending work is retained and Push stops; review the local and Drive copies before recovery. Keep plugin settings and session URLs private. This implementation has automated mock coverage but has not been verified against a live Drive account.

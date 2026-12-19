@@ -1,3 +1,4 @@
+import { pushLargeFile, shouldUseLargeUpload } from './large-push';
 import { loadSyncIgnore, isSyncIgnored, canDeleteSyncPath } from './sync-ignore';
 import type ObsidianGoogleDrive from '../main';
 import { Modal, Notice, setIcon, Setting, TFile, TFolder } from 'obsidian';
@@ -42,6 +43,11 @@ export class ConfirmPushModal extends Modal {
 					`${(op[0] as string).toUpperCase()}${op.slice(1)}`,
 				);
 				p.createSpan().setText(`: ${path}`);
+
+				if (Object.keys(t.settings.pendingUploads).some((pending) => pending === path || pending.startsWith(path + '/'))) {
+					p.createSpan().setText(' (pending upload)');
+					return;
+				}
 
 				if (
 					op === 'delete' &&
@@ -259,7 +265,11 @@ export const push = async (
 		console.error('Google Drive ignore rules could not be read', error);
 		return;
 	}
-	const initialOperations = Object.entries(t.settings.operations).filter(([path, op]) =>
+	const previewOperations = { ...t.settings.operations };
+	for (const [path, pending] of Object.entries(t.settings.pendingUploads)) {
+		if (!previewOperations[path]) previewOperations[path] = pending.fileId ? 'modify' : 'create';
+	}
+	const initialOperations = Object.entries(previewOperations).filter(([path, op]) =>
 		!isSyncIgnored(t, path, op === 'delete' || !!t.app.vault.getFolderByPath(path)) &&
 		(op !== 'delete' || canDeleteSyncPath(t, path))).sort(
 		([a], [b]) => (a < b ? -1 : a > b ? 1 : 0),
@@ -277,7 +287,28 @@ export const push = async (
 	if (!proceed) return;
 
 	const syncNotice = await t.startSync();
+	const changedDuringPush = new Set<string>();
+	let trackingPush = false;
 	try {
+		t.pushChangedPaths = changedDuringPush;
+		trackingPush = true;
+		for (const [path, pending] of Object.entries(t.settings.pendingUploads)) {
+			if (isSyncIgnored(t, path, false) || !(vault.getFileByPath(path) instanceof TFile)) {
+				throw new Error('A pending upload requires its original, included local file');
+			}
+			const expected = pending.fileId ? 'modify' : 'create';
+			if (t.settings.operations[path] && t.settings.operations[path] !== expected) {
+				throw new Error('A pending upload conflicts with a local operation');
+			}
+			t.settings.operations[path] = expected;
+		}
+		// Resolve pending sessions before pulling completed remote creates.
+		for (const [path, pending] of Object.entries(t.settings.pendingUploads)) {
+			await pushLargeFile(t, path, {}, pending.fileId);
+		}
+		if (changedDuringPush.size) throw new Error('Local files changed during upload recovery');
+		// Pull may emit its own vault events.
+		t.pushChangedPaths = undefined;
 		if (!(await pull(t, true, syncNotice))) return;
 		syncNotice.setMessage('Syncing: checking upload plan…');
 		if (!(await t.drive.getRootFolderId(true))) {
@@ -285,7 +316,9 @@ export const push = async (
 			return;
 		}
 
-		const operations = Object.entries(t.settings.operations).filter(([path, op]) =>
+		t.pushChangedPaths = changedDuringPush;
+		const allOperations = Object.entries(t.settings.operations);
+		const operations = allOperations.filter(([path, op]) =>
 			!isSyncIgnored(t, path, op === 'delete' || !!vault.getFolderByPath(path)) &&
 			(op !== 'delete' || canDeleteSyncPath(t, path)));
 
@@ -382,70 +415,62 @@ export const push = async (
 				}
 			}
 
-			const notes = files.filter((file) => file instanceof TFile);
-
-			await batchAsync(
-				notes.map((note) => async () => {
-					const id = await t.drive.uploadFile(
-						new Blob([await vault.readBinary(note)]),
-						note.name,
-						note.parent ? pathsToIds[note.parent.path] : undefined,
-						{
-							properties: splitPath(note.path),
-							modifiedTime: new Date().toISOString(),
-						},
-					);
-					if (!id) {
-						new Notice(
-							'An error occurred creating Google Drive files.',
-						);
-						return;
-					}
-
-					completed++;
-					syncNotice.setMessage(
-						getSyncMessage(33, 66, completed, files.length),
-					);
-
-					t.settings.driveIdToPath[id] = note.path;
-				}),
-			);
+			const notes = creates.map(([path]) => ({ path, file: vault.getFileByPath(path) }))
+				.filter((entry): entry is { path: string; file: TFile } => entry.file instanceof TFile);
+			for (const { path, file: note } of notes) {
+				if (changedDuringPush.has(path) || note.path !== path || vault.getFileByPath(path) !== note) {
+					changedDuringPush.add(path);
+					if (note.path !== path && vault.getFileByPath(note.path) === note) changedDuringPush.add(note.path);
+					continue;
+				}
+				const name = note.name;
+			  const parent = note.parent ? pathsToIds[note.parent.path] : undefined;
+			  const modifiedTime = new Date().toISOString();
+			  let id: string | undefined;
+			  if (shouldUseLargeUpload(t, path, note.stat.size)) {
+			    const parentId = parent || await t.drive.getRootFolderId();
+			    if (!parentId) throw new Error('Could not find the Google Drive parent folder');
+			    id = await pushLargeFile(t, path, {
+			      name: name,
+			      parents: [parentId],
+			      properties: { ...splitPath(path), vault: vault.getName() },
+			      modifiedTime,
+			    });
+			  } else {
+			    id = await t.drive.uploadFile(new Blob([await vault.readBinary(note)]), name, parent, {
+			      properties: splitPath(path), modifiedTime,
+			    });
+			  }
+			  if (!id) throw new Error('Could not create Google Drive file');
+			  t.settings.driveIdToPath[id] = path;
+			  if (t.settings.operations[path] === 'create') t.settings.operations[path] = 'modify';
+			  await t.saveSettings();
+			  completed++;
+			  syncNotice.setMessage(getSyncMessage(33, 66, completed, files.length));
+			}
 		}
 
 		if (modifies.length) {
-			let completed = 0;
-
-			const files = modifies
-				.map(([path]) => vault.getFileByPath(path))
-				.filter((file) => file instanceof TFile);
-
-			const pathToId = Object.fromEntries(
-				Object.entries(t.settings.driveIdToPath).map(([id, path]) => [
-					path,
-					id,
-				]),
-			);
-
-			await batchAsync(
-				files.map((file) => async () => {
-					const id = await t.drive.updateFile(
-						pathToId[file.path] as string,
-						new Blob([await vault.readBinary(file)]),
-						{ modifiedTime: new Date().toISOString() },
-					);
-					if (!id) {
-						new Notice(
-							'An error occurred modifying Google Drive files.',
-						);
-						return;
-					}
-
-					completed++;
-					syncNotice.setMessage(
-						getSyncMessage(66, 99, completed, files.length),
-					);
-				}),
-			);
+		  let completed = 0;
+		  const files = modifies.map(([path]) => ({ path, file: vault.getFileByPath(path) }))
+			.filter((entry): entry is { path: string; file: TFile } => entry.file instanceof TFile);
+		  const pathToId = Object.fromEntries(Object.entries(t.settings.driveIdToPath).map(([id, path]) => [path, id]));
+		  for (const { path, file } of files) {
+			if (changedDuringPush.has(path) || file.path !== path || vault.getFileByPath(path) !== file) {
+				changedDuringPush.add(path);
+				if (file.path !== path && vault.getFileByPath(file.path) === file) changedDuringPush.add(file.path);
+				continue;
+			}
+		    const targetId = pathToId[path];
+		    if (!targetId) throw new Error('Could not find the Google Drive file to update');
+		    const metadata = { modifiedTime: new Date().toISOString() };
+		    const id = shouldUseLargeUpload(t, path, file.stat.size)
+		      ? await pushLargeFile(t, path, metadata, targetId)
+		      : await t.drive.updateFile(targetId, new Blob([await vault.readBinary(file)]), metadata);
+		    if (!id) throw new Error('Could not update Google Drive file');
+		    completed++;
+		    syncNotice.setMessage(getSyncMessage(66, 99, completed, files.length));
+		  }
 		}
 
 		const configFilesToSync = (await t.drive.getConfigFilesToSync()).filter((path) => !isSyncIgnored(t, path));
@@ -527,7 +552,9 @@ export const push = async (
 
 
 
-		t.settings.operations = {};
+		for (const [path] of allOperations) {
+			if (!changedDuringPush.has(path)) delete t.settings.operations[path];
+		}
 
 		if (!(await t.endSync(syncNotice, false))) return;
 
@@ -537,6 +564,22 @@ export const push = async (
 		new Notice('Sync failed. Check your connection and try again.');
 		console.error('Google Drive push failed', error);
 	} finally {
+		if (trackingPush) {
+			t.pushChangedPaths = undefined;
+			for (const path of changedDuringPush) {
+				const pending = t.settings.pendingUploads[path];
+				const file = vault.getAbstractFileByPath(path);
+				const mapped = Object.values(t.settings.driveIdToPath).includes(path);
+				if (pending) t.settings.operations[path] = pending.fileId ? 'modify' : 'create';
+				else if (file) t.settings.operations[path] = mapped ? 'modify' : 'create';
+				else if (mapped) t.settings.operations[path] = 'delete';
+				else delete t.settings.operations[path];
+			}
+			try { await t.saveSettings(); } catch (error) {
+				console.error('Could not save pending sync operations', error);
+				new Notice('Could not save pending sync operations.');
+			}
+		}
 		if (t.syncing) t.abortSync(syncNotice);
 		else syncNotice.hide();
 	}
