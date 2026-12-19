@@ -5,7 +5,8 @@ import { durableUpload } from './durable-upload';
 import { UPLOAD_CHUNK_SIZE } from './resumable-upload';
 import { sendUploadRequest } from './requests';
 
-export const LARGE_FILE_THRESHOLD = 24 * 1024 * 1024;
+// Files of 32 MiB or more are streamed from disk through a resumable session.
+export const LARGE_FILE_THRESHOLD = 32 * 1024 * 1024;
 
 export function shouldUseLargeUpload(t: ObsidianGoogleDrive, path: string, size: number): boolean {
   return Boolean(t.settings.pendingUploads[path]) ||
