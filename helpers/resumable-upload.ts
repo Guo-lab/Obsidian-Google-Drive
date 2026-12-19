@@ -1,4 +1,5 @@
-export const UPLOAD_CHUNK_SIZE = 100 * 1024 * 1024;
+// 128 MiB: a power of two and a multiple of Google Drive's 256 KiB chunk unit.
+export const UPLOAD_CHUNK_SIZE = 128 * 1024 * 1024;
 
 export interface ChunkSource {
     size: number;
