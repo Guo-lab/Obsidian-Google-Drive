@@ -1,10 +1,10 @@
 {
-	"id": "google-drive-sync",
-	"name": "Google Drive Sync",
-	"version": "3.1.1",
+	"id": "google-drive-sync-gsq",
+	"name": "Google Drive Sync GSQ",
+	"version": "1.1.0",
 	"minAppVersion": "1.13.0",
-	"description": "Syncs a vault into Google Drive for cross-platform use (works for iOS).",
-	"author": "Richard Xiong",
+	"description": "Siqi Guo’s extension of Google Drive Sync with gitignore-style sync exclusions.",
+	"author": "Siqi Guo; based on Richard Xiong’s Google Drive Sync",
 	"authorUrl": "https://ogd.richardxiong.com",
 	"isDesktopOnly": false
 }
