@@ -104,4 +104,5 @@ Privacy Policy: [https://ogd.richardxiong.com/privacy](https://ogd.richardxiong.
 
 ## Sync exclusions
 
-This fork supports per-device sync exclusion rules. See [Sync exclusions](SYNC-EXCLUSIONS.md) for syntax and behavior.
+> [!NOTE]
+> This fork supports per-device sync exclusion rules. See [Sync exclusions](SYNC-EXCLUSIONS.md) for syntax and behavior.
