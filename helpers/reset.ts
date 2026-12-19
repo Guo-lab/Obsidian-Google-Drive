@@ -1,3 +1,4 @@
+import { isSyncIgnored, canDeleteSyncPath } from './sync-ignore';
 import type ObsidianGoogleDrive from '../main';
 import {
 	batchAsync,
@@ -56,7 +57,8 @@ export const reset = async (t: ObsidianGoogleDrive) => {
 
 		const { vault } = t.app;
 
-		const operations = Object.entries(t.settings.operations);
+		const operations = Object.entries(t.settings.operations).filter(([path]) =>
+			!isSyncIgnored(t, path, !!vault.getFolderByPath(path)));
 		const deletes = operations.filter(([_, op]) => op === 'delete');
 		const creates = operations.filter(([_, op]) => op === 'create');
 		const modifies = operations.filter(([_, op]) => op === 'modify');
@@ -72,7 +74,7 @@ export const reset = async (t: ObsidianGoogleDrive) => {
 			await t.drive.deleteFilesMinimumOperations(
 				creates
 					.map(([path]) => vault.getAbstractFileByPath(path))
-					.filter((file) => file instanceof TAbstractFile),
+					.filter((file): file is TAbstractFile => file instanceof TAbstractFile && canDeleteSyncPath(t, file.path)),
 			);
 		}
 

@@ -1,3 +1,5 @@
+import { openIgnoreEditor } from './helpers/ignore-editor';
+import { checkpointIgnoreRules, isSyncIgnored, canDeleteSyncPath, IGNORE_FILE } from './helpers/sync-ignore';
 import { checkConnection, getDriveClient } from './helpers/drive';
 import { refreshAccessToken } from './helpers/requests';
 import { pull } from './helpers/pull';
@@ -12,6 +14,7 @@ import {
 	type SettingDefinitionItem,
 	TAbstractFile,
 	TFile,
+	TFolder,
 } from 'obsidian';
 import { fixDrivePath } from './helpers/fix_drive_path';
 
@@ -25,6 +28,7 @@ interface PluginSettings {
 	driveIdToPath: Record<string, string>;
 	rootFolderId: string;
 	lastSyncedAt: number;
+	lastIgnoreRules: string;
 	changesToken: string;
 }
 
@@ -38,6 +42,7 @@ const DEFAULT_SETTINGS: PluginSettings = {
 	driveIdToPath: {},
 	rootFolderId: '',
 	lastSyncedAt: 0,
+	lastIgnoreRules: '',
 	changesToken: '',
 };
 
@@ -50,6 +55,8 @@ export default class ObsidianGoogleDrive extends Plugin {
 	drive = getDriveClient(this);
 	ribbonIcon!: HTMLElement;
 	syncing!: boolean;
+	activeSyncNotice?: Notice;
+	lastSyncError?: string;
 	autoPushTimer?: number;
 
 	async onload() {
@@ -58,6 +65,11 @@ export default class ObsidianGoogleDrive extends Plugin {
 		await this.loadSettings();
 
 		this.addSettingTab(new SettingsTab(this.app, this));
+		this.addCommand({
+			id: 'edit-sync-ignore',
+			name: 'Edit sync exclusion rules',
+			callback: () => openIgnoreEditor(this),
+		});
 
 		if (!this.settings.refreshToken) {
 			new Notice(
@@ -182,6 +194,7 @@ export default class ObsidianGoogleDrive extends Plugin {
 	}
 
 	handleCreate(file: TAbstractFile) {
+		if (isSyncIgnored(this, file.path, file instanceof TFolder)) return;
 		if (this.settings.operations[file.path] === 'delete') {
 			if (file instanceof TFile) {
 				this.settings.operations[file.path] = 'modify';
@@ -202,6 +215,7 @@ export default class ObsidianGoogleDrive extends Plugin {
 	}
 
 	handleDelete(file: TAbstractFile) {
+		if (isSyncIgnored(this, file.path, file instanceof TFolder)) return;
 		if (this.settings.operations[file.path] === 'create') {
 			delete this.settings.operations[file.path];
 		} else if (!file.path.includes('"')) {
@@ -212,6 +226,7 @@ export default class ObsidianGoogleDrive extends Plugin {
 	}
 
 	handleModify(file: TAbstractFile) {
+		if (isSyncIgnored(this, file.path, file instanceof TFolder)) return;
 		const operation = this.settings.operations[file.path];
 		if (operation === 'create' || operation === 'modify') {
 			this.scheduleAutoPush();
@@ -296,6 +311,7 @@ export default class ObsidianGoogleDrive extends Plugin {
 	}
 
 	async deleteFile(file: TAbstractFile) {
+		if (isSyncIgnored(this, file.path, file instanceof TFolder) || !canDeleteSyncPath(this, file.path)) return;
 		const oldOperation = this.settings.operations[file.path];
 		await this.app.fileManager.trashFile(file);
 		delete this.settings.operations[file.path];
@@ -303,6 +319,7 @@ export default class ObsidianGoogleDrive extends Plugin {
 	}
 
 	async startSync() {
+		this.lastSyncError = undefined;
 		if (!(await checkConnection())) {
 			new Notice(
 				'You are not connected to the internet, so you cannot sync right now. Please try syncing once you have connection again.',
@@ -312,7 +329,8 @@ export default class ObsidianGoogleDrive extends Plugin {
 		this.clearAutoPushTimer();
 		this.ribbonIcon.addClass('spin');
 		this.syncing = true;
-		return new Notice('Syncing (0%)', 0);
+		this.activeSyncNotice = new Notice('Syncing: checking Google Drive…', 0);
+		return this.activeSyncNotice;
 	}
 
 	async endSync(syncNotice?: Notice, retainConfigChanges = true) {
@@ -339,12 +357,13 @@ export default class ObsidianGoogleDrive extends Plugin {
 			this.abortSync(syncNotice);
 			return false;
 		}
+		checkpointIgnoreRules(this);
 		this.settings.lastSyncedAt = syncedAt;
 		this.settings.changesToken = changesToken;
 		await this.saveSettings();
 		this.ribbonIcon.removeClass('spin');
 		this.syncing = false;
-		syncNotice?.hide();
+		this.closeSyncNotice(syncNotice);
 		this.resumeAutoPushIfNeeded();
 		return true;
 	}
@@ -352,8 +371,14 @@ export default class ObsidianGoogleDrive extends Plugin {
 	abortSync(syncNotice?: Notice) {
 		this.ribbonIcon.removeClass('spin');
 		this.syncing = false;
-		syncNotice?.hide();
+		this.closeSyncNotice(syncNotice);
 		this.resumeAutoPushIfNeeded();
+	}
+
+	closeSyncNotice(syncNotice?: Notice) {
+		if (syncNotice !== this.activeSyncNotice) syncNotice?.hide();
+		this.activeSyncNotice?.hide();
+		this.activeSyncNotice = undefined;
 	}
 }
 
@@ -367,6 +392,13 @@ class SettingsTab extends PluginSettingTab {
 
 	getSettingDefinitions(): SettingDefinitionItem[] {
 		return [
+			{
+				name: 'Sync exclusion rules',
+				desc: `Edit ${IGNORE_FILE} in the vault root using gitignore patterns. Rules are local to each device. Excluded files are kept, never deleted. Reloaded before each sync.`,
+				render: (setting) => {
+					setting.addButton((button) => button.setButtonText('Edit rules').onClick(() => openIgnoreEditor(this.plugin)));
+				},
+			},
 			{
 				name: 'Get refresh token',
 				render: (setting) => {

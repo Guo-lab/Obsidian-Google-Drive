@@ -14,7 +14,10 @@
 	},
 	"keywords": [],
 	"license": "0-BSD",
-	"devDependencies": {
+	"dependencies": {
+    "ignore": "^7.0.12"
+  },
+  "devDependencies": {
 		"@eslint/js": "^9.39.4",
 		"@types/node": "^22.15.17",
 		"esbuild": "0.25.5",

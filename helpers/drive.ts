@@ -1,3 +1,4 @@
+import { isSyncIgnored, canDeleteSyncPath } from './sync-ignore';
 import type ObsidianGoogleDrive from '../main';
 import { getDriveAgent } from './requests';
 import { requestUrl, TAbstractFile, TFolder } from 'obsidian';
@@ -497,6 +498,7 @@ export const getDriveClient = (t: ObsidianGoogleDrive) => {
 	};
 
 	const deleteFilesMinimumOperations = async (files: TAbstractFile[]) => {
+		files = files.filter((file) => !isSyncIgnored(t, file.path, file instanceof TFolder) && canDeleteSyncPath(t, file.path));
 		const folders = files.filter((file) => file instanceof TFolder);
 
 		if (folders.length) {
@@ -575,7 +577,7 @@ export const getDriveClient = (t: ObsidianGoogleDrive) => {
 				),
 		);
 
-		return configFilesToSync;
+		return configFilesToSync.filter((path) => !isSyncIgnored(t, path));
 	};
 
 	return {

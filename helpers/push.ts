@@ -1,3 +1,4 @@
+import { loadSyncIgnore, isSyncIgnored, canDeleteSyncPath } from './sync-ignore';
 import type ObsidianGoogleDrive from '../main';
 import { Modal, Notice, setIcon, Setting, TFile, TFolder } from 'obsidian';
 import {
@@ -253,7 +254,14 @@ export const push = async (
 	skipConfirmation = false,
 ) => {
 	if (t.syncing) return;
-	const initialOperations = Object.entries(t.settings.operations).sort(
+	try { await loadSyncIgnore(t); } catch (error) {
+		new Notice('Could not read sync exclusion rules. Sync cancelled.');
+		console.error('Google Drive ignore rules could not be read', error);
+		return;
+	}
+	const initialOperations = Object.entries(t.settings.operations).filter(([path, op]) =>
+		!isSyncIgnored(t, path, op === 'delete' || !!t.app.vault.getFolderByPath(path)) &&
+		(op !== 'delete' || canDeleteSyncPath(t, path))).sort(
 		([a], [b]) => (a < b ? -1 : a > b ? 1 : 0),
 	); // Alphabetical
 
@@ -270,13 +278,16 @@ export const push = async (
 
 	const syncNotice = await t.startSync();
 	try {
-		if (!(await pull(t, true))) return;
+		if (!(await pull(t, true, syncNotice))) return;
+		syncNotice.setMessage('Syncing: checking upload plan…');
 		if (!(await t.drive.getRootFolderId(true))) {
 			new Notice('Could not verify the Google Drive vault folder.');
 			return;
 		}
 
-		const operations = Object.entries(t.settings.operations);
+		const operations = Object.entries(t.settings.operations).filter(([path, op]) =>
+			!isSyncIgnored(t, path, op === 'delete' || !!vault.getFolderByPath(path)) &&
+			(op !== 'delete' || canDeleteSyncPath(t, path)));
 
 		const deletes = operations.filter(([_, op]) => op === 'delete');
 		const creates = operations.filter(([_, op]) => op === 'create');
@@ -301,7 +312,7 @@ export const push = async (
 		await Promise.all(
 			configOnDrive.map(async ({ properties }) => {
 				const path = unSplitPath(properties);
-				if (!(await adapter.exists(path))) {
+				if (!isSyncIgnored(t, path, true) && canDeleteSyncPath(t, path) && !(await adapter.exists(path))) {
 					deletes.push([path, 'delete']);
 				}
 			}),
@@ -437,7 +448,7 @@ export const push = async (
 			);
 		}
 
-		const configFilesToSync = await t.drive.getConfigFilesToSync();
+		const configFilesToSync = (await t.drive.getConfigFilesToSync()).filter((path) => !isSyncIgnored(t, path));
 
 		const foldersToCreate = new Set<string>();
 		configFilesToSync.forEach((path) => {
@@ -514,20 +525,19 @@ export const push = async (
 			}),
 		);
 
-		await t.drive.updateFile(
-			pathsToIds[
-				vault.configDir + '/plugins/google-drive-sync/data.json'
-			] as string,
-			new Blob([JSON.stringify(t.settings, null, 2)]),
-			{ modifiedTime: new Date().toISOString() },
-		);
+
 
 		t.settings.operations = {};
 
 		if (!(await t.endSync(syncNotice, false))) return;
 
 		new Notice('Sync complete!');
+	} catch (error) {
+		t.lastSyncError = error instanceof Error ? error.message : String(error);
+		new Notice('Sync failed. Check your connection and try again.');
+		console.error('Google Drive push failed', error);
 	} finally {
 		if (t.syncing) t.abortSync(syncNotice);
+		else syncNotice.hide();
 	}
 };

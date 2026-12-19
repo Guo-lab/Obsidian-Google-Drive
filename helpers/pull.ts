@@ -1,3 +1,4 @@
+import { loadSyncIgnore, isSyncIgnored, ignoreRulesChanged, wasSyncIgnored, canDeleteSyncPath } from './sync-ignore';
 import type ObsidianGoogleDrive from '../main';
 import { Notice, TFile, TFolder } from 'obsidian';
 import {
@@ -10,8 +11,8 @@ import {
 } from './drive';
 import { refreshAccessToken } from './requests';
 
-export const pull = async (t: ObsidianGoogleDrive, silenceNotices = false) => {
-	let syncNotice = undefined;
+export const pull = async (t: ObsidianGoogleDrive, silenceNotices = false, parentNotice?: Notice) => {
+	let syncNotice = parentNotice;
 
 	if (!silenceNotices) {
 		if (t.syncing) return;
@@ -20,6 +21,7 @@ export const pull = async (t: ObsidianGoogleDrive, silenceNotices = false) => {
 	try {
 		const { vault } = t.app;
 		const adapter = vault.adapter;
+		await loadSyncIgnore(t);
 
 		if (!t.accessToken.token) {
 			if (!(await refreshAccessToken(t))) {
@@ -31,9 +33,10 @@ export const pull = async (t: ObsidianGoogleDrive, silenceNotices = false) => {
 			}
 		}
 
-		const recentlyModified = await t.drive.searchFiles({
+		syncNotice?.setMessage('Syncing: checking cloud files…');
+		const remoteFiles = await t.drive.searchFiles({
 			include: ['id', 'modifiedTime', 'properties', 'mimeType'],
-			matches: [
+			matches: ignoreRulesChanged(t) ? undefined : [
 				{
 					modifiedTime: {
 						gt: new Date(t.settings.lastSyncedAt).toISOString(),
@@ -41,15 +44,29 @@ export const pull = async (t: ObsidianGoogleDrive, silenceNotices = false) => {
 				},
 			],
 		});
-		if (!recentlyModified) {
+		if (!remoteFiles) {
 			new Notice('An error occurred fetching Google Drive files.');
 			t.abortSync(syncNotice);
 			return false;
 		}
 
+		for (const file of remoteFiles) {
+			const path = unSplitPath(file.properties);
+			if (isSyncIgnored(t, path, file.mimeType === folderMimeType)) {
+				t.settings.driveIdToPath[file.id] = path;
+			}
+		}
+		const includedRemoteFiles = remoteFiles.filter(({ properties, mimeType }) =>
+			!isSyncIgnored(t, unSplitPath(properties), mimeType === folderMimeType));
+		// Rule edits require a metadata rescan, not re-downloading every file.
+		const recentlyModified = includedRemoteFiles.filter((file) =>
+			Date.parse(file.modifiedTime) > t.settings.lastSyncedAt ||
+			(ignoreRulesChanged(t) && wasSyncIgnored(t, unSplitPath(file.properties), file.mimeType === folderMimeType)));
+
 		const cloudSet = new Set(
 			Object.values(t.settings.driveIdToPath).filter(
 				(path) =>
+					!isSyncIgnored(t, path) &&
 					!path.startsWith(vault.configDir + '/') &&
 					path !== vault.configDir,
 			),
@@ -59,11 +76,11 @@ export const pull = async (t: ObsidianGoogleDrive, silenceNotices = false) => {
 			vault
 				.getAllLoadedFiles()
 				.map((file) => file.path)
-				.filter((path) => path !== '/'),
+				.filter((path) => path !== '/' && !isSyncIgnored(t, path, !!vault.getFolderByPath(path))),
 		);
 
 		cloudSet.forEach((path) => {
-			if (!localSet.has(path)) {
+			if (!localSet.has(path) && !wasSyncIgnored(t, path, true) && canDeleteSyncPath(t, path)) {
 				t.settings.operations[path] = 'delete';
 			}
 		});
@@ -76,6 +93,10 @@ export const pull = async (t: ObsidianGoogleDrive, silenceNotices = false) => {
 				continue;
 			}
 
+			if (isSyncIgnored(t, path, t.settings.operations[path] === 'delete')) {
+				delete t.settings.operations[path];
+				continue;
+			}
 			const operation = t.settings.operations[path];
 			const existsLocally = localSet.has(path);
 
@@ -88,16 +109,19 @@ export const pull = async (t: ObsidianGoogleDrive, silenceNotices = false) => {
 			}
 		}
 
-		recentlyModified.forEach(({ properties }) =>
+		includedRemoteFiles.forEach(({ properties }) =>
 			cloudSet.add(unSplitPath(properties)),
 		);
 
 		localSet.forEach((path) => {
-			if (!cloudSet.has(path)) {
+			if (ignoreRulesChanged(t) && wasSyncIgnored(t, path, !!vault.getFolderByPath(path))) {
+				t.settings.operations[path] = cloudSet.has(path) ? 'modify' : 'create';
+			} else if (!cloudSet.has(path)) {
 				t.settings.operations[path] = 'create';
 			}
 		});
 
+		syncNotice?.setMessage('Syncing: checking cloud changes…');
 		const changes = await t.drive.getChanges(t.settings.changesToken);
 		if (!changes) {
 			new Notice('An error occurred fetching Google Drive changes.');
@@ -119,6 +143,7 @@ export const pull = async (t: ObsidianGoogleDrive, silenceNotices = false) => {
 				const path = t.settings.driveIdToPath[fileId];
 				if (!path) return;
 				delete t.settings.driveIdToPath[fileId];
+				if (isSyncIgnored(t, path, true) || !canDeleteSyncPath(t, path)) return;
 
 				const file = vault.getAbstractFileByPath(path);
 
@@ -129,12 +154,7 @@ export const pull = async (t: ObsidianGoogleDrive, silenceNotices = false) => {
 				return file;
 			});
 
-		if (!recentlyModified.length && !deletions.length) {
-			if (silenceNotices) return true;
-			const ended = await t.endSync(syncNotice);
-			if (ended) new Notice("You're up to date!");
-			return ended;
-		}
+
 
 		const pathToId = Object.fromEntries(
 			Object.entries(t.settings.driveIdToPath).map(([id, path]) => [
@@ -144,7 +164,7 @@ export const pull = async (t: ObsidianGoogleDrive, silenceNotices = false) => {
 		);
 
 		const updateMap = () => {
-			recentlyModified.forEach(({ id, properties }) => {
+			 includedRemoteFiles.forEach(({ id, properties }) => {
 				pathToId[unSplitPath(properties)] = id;
 			});
 
@@ -154,6 +174,13 @@ export const pull = async (t: ObsidianGoogleDrive, silenceNotices = false) => {
 		};
 
 		updateMap();
+
+		if (!recentlyModified.length && !deletions.length) {
+			if (silenceNotices) return true;
+			const ended = await t.endSync(syncNotice);
+			if (ended) new Notice("You're up to date!");
+			return ended;
+		}
 
 		const deleteFiles = async () => {
 			const deletedFiles = deletions
@@ -173,7 +200,7 @@ export const pull = async (t: ObsidianGoogleDrive, silenceNotices = false) => {
 			const deletedFolders = deletions
 				.filter((folder) => folder instanceof TFolder)
 				.filter((folder: TFolder) => {
-					if (pathToId[folder.path]) return;
+					if (pathToId[folder.path] || !canDeleteSyncPath(t, folder.path)) return;
 					if (
 						folder.children.find(
 							({ path }) => !deletionPaths.includes(path),
@@ -275,7 +302,7 @@ export const pull = async (t: ObsidianGoogleDrive, silenceNotices = false) => {
 					.filter(({ removed }) => removed)
 					.map(async ({ fileId }) => {
 						const path = removedPaths[fileId];
-						if (!path || vault.getAbstractFileByPath(path)) return;
+						if (!path || isSyncIgnored(t, path, true) || !canDeleteSyncPath(t, path) || vault.getAbstractFileByPath(path)) return;
 						const stat = await adapter.stat(path);
 						if (!stat) return;
 						return { path, type: stat.type };
@@ -374,6 +401,7 @@ export const pull = async (t: ObsidianGoogleDrive, silenceNotices = false) => {
 		if (ended) new Notice('Files have been synced from Google Drive!');
 		return ended;
 	} catch (error) {
+		t.lastSyncError = error instanceof Error ? error.message : String(error);
 		t.abortSync(syncNotice);
 		new Notice('Sync failed unexpectedly. Please try again.');
 		console.error('Google Drive pull failed', error);

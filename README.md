@@ -101,3 +101,7 @@ Note: Instructions are also on this plugin's homepage with images at [https://og
     - We will not add any implementation to automate this process because it inherently messes with other synced devices
 
 Privacy Policy: [https://ogd.richardxiong.com/privacy](https://ogd.richardxiong.com/privacy)
+
+## Sync exclusions
+
+This fork supports per-device sync exclusion rules. See [Sync exclusions](SYNC-EXCLUSIONS.md) for syntax and behavior.

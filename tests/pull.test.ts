@@ -34,7 +34,8 @@ import { TFile } from 'obsidian';
 
 const createPlugin = () => {
 	const adapter = {
-		exists: vi.fn(async () => false),
+		exists: vi.fn(async (_path: string) => false),
+		read: vi.fn(async () => ''),
 		stat: vi.fn(
 			async (
 				_path: string,
@@ -86,6 +87,64 @@ const createPlugin = () => {
 };
 
 describe('pull', () => {
+	it('skips excluded downloads and remote deletions without inventing local creates or deletes', async () => {
+		const plugin = createPlugin();
+		plugin.app.vault.adapter.exists.mockImplementation(async (path: string) => path === 'google-drive-sync.ignore');
+		plugin.app.vault.adapter.read.mockResolvedValue('*.mp4\nconfig/plugins/private/');
+		plugin.settings.driveIdToPath = { old: 'local.mp4', hidden: 'config/plugins/private/data.json' };
+		plugin.app.vault.getAllLoadedFiles.mockReturnValue([{ path: 'local.mp4' }, { path: 'new.mp4' }]);
+		plugin.drive.searchFiles.mockResolvedValueOnce([
+			{ id: 'movie', properties: { path: 'cloud.mp4' }, mimeType: 'video/mp4', modifiedTime: '2025-01-01T00:00:00.000Z' },
+			{ id: 'note', properties: { path: 'cloud.md' }, mimeType: 'text/markdown', modifiedTime: '2025-01-01T00:00:00.000Z' },
+		]);
+		plugin.drive.getChanges.mockResolvedValueOnce([{ removed: true, fileId: 'old' }, { removed: true, fileId: 'hidden' }]);
+		plugin.drive.getFile.mockReturnValue({ arrayBuffer: vi.fn(async () => new ArrayBuffer(1)) });
+		await expect(pull(plugin as never, true)).resolves.toBe(true);
+		expect(plugin.drive.getFile).toHaveBeenCalledExactlyOnceWith('note');
+		expect(plugin.settings.operations).toEqual({});
+		expect(plugin.app.vault.adapter.trashLocal).not.toHaveBeenCalled();
+		expect(plugin.settings.driveIdToPath.movie).toBe('cloud.mp4');
+	});
+
+	it('preserves local edits when a previously excluded file is included again', async () => {
+		const plugin = createPlugin();
+		Object.assign(plugin.settings, { lastIgnoreRules: '*.mp4', lastSyncedAt: Date.now() });
+		plugin.settings.driveIdToPath = { movie: 'cloud.mp4' };
+		plugin.app.vault.getAllLoadedFiles.mockReturnValue([{ path: 'cloud.mp4' }]);
+		plugin.app.vault.adapter.exists.mockImplementation(async (path: string) => path === 'cloud.mp4');
+		plugin.drive.searchFiles.mockResolvedValueOnce([{ id: 'movie', properties: { path: 'cloud.mp4' }, mimeType: 'video/mp4', modifiedTime: '2025-01-01T00:00:00.000Z' }]);
+		await expect(pull(plugin as never, true)).resolves.toBe(true);
+		expect(plugin.drive.getFile).not.toHaveBeenCalled();
+		expect(plugin.settings.operations['cloud.mp4']).toBe('modify');
+	});
+
+	it('rescans metadata after a rule edit without downloading unchanged included files', async () => {
+		const plugin = createPlugin();
+		Object.assign(plugin.settings, { lastIgnoreRules: '*.mp4', lastSyncedAt: Date.now() });
+		plugin.app.vault.adapter.exists.mockImplementation(async (path: string) => path === 'google-drive-sync.ignore');
+		plugin.app.vault.adapter.read.mockResolvedValue('*.mov');
+		plugin.drive.searchFiles.mockResolvedValueOnce([
+			{ id: 'note', properties: { path: 'note.md' }, mimeType: 'text/markdown', modifiedTime: '2025-01-01T00:00:00.000Z' },
+			{ id: 'movie', properties: { path: 'clip.mov' }, mimeType: 'video/quicktime', modifiedTime: '2025-01-01T00:00:00.000Z' },
+		]);
+		await expect(pull(plugin as never, true)).resolves.toBe(true);
+		expect(plugin.drive.getFile).not.toHaveBeenCalled();
+		expect(plugin.settings.driveIdToPath.note).toBe('note.md');
+		expect(plugin.settings.operations).toEqual({});
+	});
+
+	it('rechecks old remote files after removing an exclusion rather than deleting them', async () => {
+		const plugin = createPlugin();
+		Object.assign(plugin.settings, { lastIgnoreRules: '*.mp4', lastSyncedAt: Date.now() });
+		plugin.settings.driveIdToPath = { movie: 'cloud.mp4' };
+		plugin.drive.searchFiles.mockResolvedValueOnce([{ id: 'movie', properties: { path: 'cloud.mp4' }, mimeType: 'video/mp4', modifiedTime: '2025-01-01T00:00:00.000Z' }]);
+		plugin.drive.getFile.mockReturnValue({ arrayBuffer: vi.fn(async () => new ArrayBuffer(1)) });
+		await expect(pull(plugin as never, true)).resolves.toBe(true);
+		expect(plugin.drive.searchFiles).toHaveBeenCalledWith(expect.objectContaining({ matches: undefined }));
+		expect(plugin.upsertFile).toHaveBeenCalledWith('cloud.mp4', expect.any(ArrayBuffer), expect.any(String));
+		expect(plugin.settings.operations).not.toHaveProperty('cloud.mp4');
+	});
+
 	beforeEach(() => {
 		notices.length = 0;
 	});

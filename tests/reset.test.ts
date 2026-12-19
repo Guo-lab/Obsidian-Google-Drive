@@ -108,6 +108,7 @@ describe('reset', () => {
 						exists: vi.fn(async () => false),
 					},
 					getAllLoadedFiles: vi.fn(() => [...files.values()]),
+					getFolderByPath: vi.fn(() => null),
 					getAbstractFileByPath: vi.fn((path: string) => files.get(path)),
 					getFileByPath: vi.fn((path: string) => files.get(path)),
 				},

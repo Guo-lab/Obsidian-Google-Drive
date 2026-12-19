@@ -24,7 +24,7 @@ vi.mock('obsidian', () => {
 		}
 		setTitle() {}
 		open() {
-			const confirm = buttons.find((button) => button.text === 'Confirm');
+			const confirm = [...buttons].reverse().find((button) => button.text === 'Confirm');
 			void confirm?.click?.();
 		}
 		close() {
@@ -63,7 +63,11 @@ vi.mock('obsidian', () => {
 			this.parent = parent;
 		}
 	}
-	class TFolder extends TFile {}
+	class TFolder {
+		path = '';
+		name = '';
+		parent?: { path: string };
+	}
 	return {
 		Modal,
 		Notice: class {},
@@ -88,7 +92,7 @@ describe('push', () => {
 		expect(plugin.startSync).not.toHaveBeenCalled();
 	});
 
-	it('pushes creates, modifications, and deletions as one complete sync', async () => {
+	it.each(['', '*.mp4'])('pushes included changes while preserving excluded files (%s)', async (rules) => {
 		const root = { path: '' };
 		const folder = new TFolder();
 		const created = new TFile();
@@ -128,8 +132,9 @@ describe('push', () => {
 			app: {
 				vault: {
 					configDir: '.config',
-					adapter: { exists: vi.fn(async () => true) },
+					adapter: { exists: vi.fn(async () => true), read: vi.fn(async () => rules) },
 					getAllLoadedFiles: vi.fn(() => [...files.values()]),
+					getFolderByPath: vi.fn((path: string) => { const f = files.get(path); return f instanceof TFolder ? f : null; }),
 					getAbstractFileByPath: vi.fn((path: string) => files.get(path)),
 					getFileByPath: vi.fn((path: string) => files.get(path)),
 					readBinary: vi.fn(async () => new ArrayBuffer(1)),
@@ -160,8 +165,14 @@ describe('push', () => {
 			abortSync: vi.fn(),
 		};
 
+		if (rules) {
+			Object.assign(plugin.settings.operations, { 'old.mp4': 'delete', 'new.mp4': 'create', 'changed.mp4': 'modify', 'remote': 'delete' });
+			Object.assign(plugin.settings.driveIdToPath, { movie: 'old.mp4', child: 'remote/keep.mp4', parent: 'remote' });
+		}
 		await push(plugin as never);
 
+		expect(drive.uploadFile).toHaveBeenCalledTimes(1);
+		expect(drive.updateFile).toHaveBeenCalledTimes(1);
 		expect(drive.batchDelete).toHaveBeenCalledWith(['deleted-id']);
 		expect(drive.getRootFolderId).toHaveBeenCalledWith(true);
 		expect(drive.createFolder).toHaveBeenCalled();

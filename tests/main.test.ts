@@ -125,6 +125,16 @@ describe('ObsidianGoogleDrive operation tracking', () => {
 });
 
 describe('ObsidianGoogleDrive sync lifecycle', () => {
+	it('cleans the parent progress notice when an inner pull aborts without its own notice', () => {
+		const plugin = createPlugin();
+		const notice = { hide: vi.fn() };
+		plugin.activeSyncNotice = notice as never;
+		plugin.abortSync();
+		expect(notice.hide).toHaveBeenCalledOnce();
+		expect(plugin.syncing).toBe(false);
+		expect(plugin.activeSyncNotice).toBeUndefined();
+	});
+
 	it('stores a new checkpoint only after it is available', async () => {
 		vi.spyOn(Date, 'now').mockReturnValue(1234);
 		const plugin = createPlugin();
