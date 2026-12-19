@@ -12,6 +12,7 @@ export interface FileMetadata {
 	properties: Record<string, string>;
 	modifiedTime: string;
 	trashed: boolean;
+	md5Checksum?: string;
 }
 
 type StringSearch = string | { contains: string } | { not: string };

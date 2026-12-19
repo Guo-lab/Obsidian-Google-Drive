@@ -1,7 +1,9 @@
 import { pushLargeFile, shouldUseLargeUpload } from './large-push';
 import { loadSyncIgnore, isSyncIgnored, canDeleteSyncPath } from './sync-ignore';
 import type ObsidianGoogleDrive from '../main';
-import { Modal, Notice, setIcon, Setting, TFile, TFolder } from 'obsidian';
+import { Modal, Notice, Platform, setIcon, Setting, TFile, TFolder } from 'obsidian';
+import { reconcileRemote } from './reconcile';
+import { runPool, POOL_MAX_BYTES } from './upload-pool';
 import {
 	batchAsync,
 	fileNameFromPath,
@@ -351,28 +353,131 @@ export const push = async (
 			}),
 		);
 
+		// Local is authoritative: line the path/ID records up with what is
+		// really on Google Drive before deleting, creating or updating.
+		syncNotice.setMessage('Syncing: matching with Google Drive…');
+		const reconciled = await reconcileRemote(t, pathsToIds);
+		if (reconciled && (reconciled.trashed || reconciled.staleRemoved || reconciled.adopted)) {
+			console.debug('Google Drive push: reconciled with remote', reconciled);
+		}
+
 		if (deletes.length) {
-			const idsToDelete = deletes.map(([path]) => {
-				const id = pathsToIds[path];
-				return id;
-			});
-			if (idsToDelete.some((id) => !id)) {
-				new Notice(
-					'Could not identify all Google Drive files to delete.',
+			// A path with no Google Drive file is already gone remotely (or was
+			// never uploaded): skip it instead of aborting the whole push.
+			const idsToDelete = deletes
+				.map(([path]) => pathsToIds[path])
+				.filter((id): id is string => !!id);
+			if (idsToDelete.length < deletes.length) {
+				console.debug(
+					`Google Drive push: skipped ${deletes.length - idsToDelete.length} deletion(s) with no matching Google Drive file`,
 				);
-				return;
 			}
 
-			const uniqueIds = [...new Set(idsToDelete as string[])];
-			const deleteRequest = await t.drive.batchDelete(uniqueIds);
-			if (!deleteRequest) {
-				new Notice('An error occurred deleting Google Drive files.');
-				return;
+			const uniqueIds = [...new Set(idsToDelete)];
+			if (uniqueIds.length) {
+				const deleteRequest = await t.drive.batchDelete(uniqueIds);
+				if (!deleteRequest) {
+					new Notice('An error occurred deleting Google Drive files.');
+					return;
+				}
 			}
 			uniqueIds.forEach((id) => delete t.settings.driveIdToPath[id]);
+			for (const [path] of deletes) {
+				delete pathsToIds[path];
+				if (!changedDuringPush.has(path) && t.settings.operations[path] === 'delete') {
+					delete t.settings.operations[path];
+				}
+			}
+			await t.saveSettings();
 		}
 
 		syncNotice.setMessage('Syncing (33%)');
+
+		const failed = new Map<string, unknown>();
+		const uploaded = new Map<string, { id: string; checksum?: string }>();
+		let lastSave = Date.now();
+		const saveProgress = async () => {
+			if (Date.now() - lastSave < 20_000) return;
+			lastSave = Date.now();
+			await t.saveSettings();
+		};
+		const md5Of = async (data: ArrayBuffer) => {
+			if (!Platform.isDesktopApp) return;
+			try {
+				const crypto = await import('crypto');
+				return crypto.createHash('md5').update(new Uint8Array(data)).digest('hex');
+			} catch {
+				return;
+			}
+		};
+		const isLarge = (path: string, size: number) => shouldUseLargeUpload(t, path, size);
+		const poolOptions = { maxConcurrency: Platform.isDesktopApp ? undefined : 1 };
+		// Creates the file on Google Drive, or overwrites the copy that is
+		// already there for this path, so a retried push never duplicates it.
+		const uploadOne = async (path: string, note: TFile) => {
+			if (changedDuringPush.has(path) || note.path !== path || vault.getFileByPath(path) !== note) {
+				changedDuringPush.add(path);
+				if (note.path !== path && vault.getFileByPath(note.path) === note) changedDuringPush.add(note.path);
+				return;
+			}
+			const existingId = pathsToIds[path];
+			const parentPath = note.parent?.path;
+			const parent = parentPath ? pathsToIds[parentPath] : undefined;
+			if (!existingId && parentPath && parentPath !== '/' && !parent) {
+				throw new Error('The parent folder is not on Google Drive yet');
+			}
+			const modifiedTime = new Date().toISOString();
+			let id: string | undefined;
+			let checksum: string | undefined;
+			if (isLarge(path, note.stat.size)) {
+				if (existingId) {
+					id = await pushLargeFile(t, path, { modifiedTime }, existingId);
+				} else {
+					const parentId = parent || (await t.drive.getRootFolderId());
+					if (!parentId) throw new Error('Could not find the Google Drive parent folder');
+					id = await pushLargeFile(t, path, {
+						name: note.name,
+						parents: [parentId],
+						properties: { ...splitPath(path), vault: vault.getName() },
+						modifiedTime,
+					});
+				}
+			} else {
+				const data = await vault.readBinary(note);
+				checksum = await md5Of(data);
+				id = existingId
+					? await t.drive.updateFile(existingId, new Blob([data]), { modifiedTime })
+					: await t.drive.uploadFile(new Blob([data]), note.name, parent, {
+							properties: splitPath(path),
+							modifiedTime,
+						});
+			}
+			if (!id) throw new Error('Could not upload the file to Google Drive');
+			t.settings.driveIdToPath[id] = path;
+			pathsToIds[path] = id;
+			uploaded.set(path, { id, checksum });
+			if (!changedDuringPush.has(path) && !isLarge(path, note.stat.size)) delete t.settings.operations[path];
+			await saveProgress();
+		};
+		const uploadAll = async (
+			entries: { path: string; file: TFile }[],
+			onDone: () => void,
+		) => {
+			const failures = await runPool(
+				entries,
+				({ path, file }) => (isLarge(path, file.stat.size) ? POOL_MAX_BYTES : file.stat.size),
+				async ({ path, file }) => {
+					await uploadOne(path, file);
+					onDone();
+				},
+				poolOptions,
+			);
+			for (const { item, error } of failures) {
+				failed.set(item.path, error);
+				changedDuringPush.add(item.path);
+				console.error(`Google Drive push: could not upload ${item.path}`, error);
+			}
+		};
 
 		if (creates.length) {
 			let completed = 0;
@@ -388,6 +493,10 @@ export const push = async (
 				for (const batch of batches) {
 					await batchAsync(
 						batch.map((folder) => async () => {
+							if (pathsToIds[folder.path]) {
+								completed++;
+								return;
+							}
 							const id = await t.drive.createFolder({
 								name: folder.name,
 								parent: folder.parent
@@ -417,60 +526,45 @@ export const push = async (
 
 			const notes = creates.map(([path]) => ({ path, file: vault.getFileByPath(path) }))
 				.filter((entry): entry is { path: string; file: TFile } => entry.file instanceof TFile);
-			for (const { path, file: note } of notes) {
-				if (changedDuringPush.has(path) || note.path !== path || vault.getFileByPath(path) !== note) {
-					changedDuringPush.add(path);
-					if (note.path !== path && vault.getFileByPath(note.path) === note) changedDuringPush.add(note.path);
-					continue;
-				}
-				const name = note.name;
-			  const parent = note.parent ? pathsToIds[note.parent.path] : undefined;
-			  const modifiedTime = new Date().toISOString();
-			  let id: string | undefined;
-			  if (shouldUseLargeUpload(t, path, note.stat.size)) {
-			    const parentId = parent || await t.drive.getRootFolderId();
-			    if (!parentId) throw new Error('Could not find the Google Drive parent folder');
-			    id = await pushLargeFile(t, path, {
-			      name: name,
-			      parents: [parentId],
-			      properties: { ...splitPath(path), vault: vault.getName() },
-			      modifiedTime,
-			    });
-			  } else {
-			    id = await t.drive.uploadFile(new Blob([await vault.readBinary(note)]), name, parent, {
-			      properties: splitPath(path), modifiedTime,
-			    });
-			  }
-			  if (!id) throw new Error('Could not create Google Drive file');
-			  t.settings.driveIdToPath[id] = path;
-			  if (t.settings.operations[path] === 'create') t.settings.operations[path] = 'modify';
-			  await t.saveSettings();
-			  completed++;
-			  syncNotice.setMessage(getSyncMessage(33, 66, completed, files.length));
-			}
+			await uploadAll(notes, () => {
+				completed++;
+				syncNotice.setMessage(getSyncMessage(33, 66, completed, files.length));
+			});
 		}
 
 		if (modifies.length) {
-		  let completed = 0;
-		  const files = modifies.map(([path]) => ({ path, file: vault.getFileByPath(path) }))
-			.filter((entry): entry is { path: string; file: TFile } => entry.file instanceof TFile);
-		  const pathToId = Object.fromEntries(Object.entries(t.settings.driveIdToPath).map(([id, path]) => [path, id]));
-		  for (const { path, file } of files) {
-			if (changedDuringPush.has(path) || file.path !== path || vault.getFileByPath(path) !== file) {
+			let completed = 0;
+			const files = modifies
+				.map(([path]) => ({ path, file: vault.getFileByPath(path) }))
+				.filter((entry): entry is { path: string; file: TFile } => entry.file instanceof TFile);
+			// A modified file with no Google Drive copy is uploaded as new.
+			await uploadAll(files, () => {
+				completed++;
+				syncNotice.setMessage(getSyncMessage(66, 99, completed, files.length));
+			});
+		}
+
+		// Compare what was just uploaded with what Google Drive stored.
+		const toVerify = [...uploaded].filter(([path, upload]) => upload.checksum && !failed.has(path));
+		if (toVerify.length) {
+			syncNotice.setMessage('Syncing: verifying uploads…');
+			const listing = await t.drive.searchFiles({ include: ['id', 'md5Checksum'] });
+			const remoteChecksums = new Map((listing ?? []).map((file) => [file.id, file.md5Checksum]));
+			for (const [path, upload] of toVerify) {
+				let remote = remoteChecksums.get(upload.id);
+				if (remote?.toLowerCase() !== upload.checksum) {
+					// The listing can lag behind an upload; ask for this file directly.
+					try {
+						remote = await t.drive.getChecksum(upload.id);
+					} catch {
+						remote = undefined;
+					}
+				}
+				if (remote?.toLowerCase() === upload.checksum) continue;
+				failed.set(path, new Error('Google Drive checksum did not match the local file'));
 				changedDuringPush.add(path);
-				if (file.path !== path && vault.getFileByPath(file.path) === file) changedDuringPush.add(file.path);
-				continue;
+				console.error(`Google Drive push: ${path} did not verify and stays in the queue`);
 			}
-		    const targetId = pathToId[path];
-		    if (!targetId) throw new Error('Could not find the Google Drive file to update');
-		    const metadata = { modifiedTime: new Date().toISOString() };
-		    const id = shouldUseLargeUpload(t, path, file.stat.size)
-		      ? await pushLargeFile(t, path, metadata, targetId)
-		      : await t.drive.updateFile(targetId, new Blob([await vault.readBinary(file)]), metadata);
-		    if (!id) throw new Error('Could not update Google Drive file');
-		    completed++;
-		    syncNotice.setMessage(getSyncMessage(66, 99, completed, files.length));
-		  }
 		}
 
 		const configFilesToSync = (await t.drive.getConfigFilesToSync()).filter((path) => !isSyncIgnored(t, path));
@@ -558,7 +652,13 @@ export const push = async (
 
 		if (!(await t.endSync(syncNotice, false))) return;
 
-		new Notice('Sync complete!');
+		new Notice(
+			failed.size
+				? `Sync finished, but ${failed.size} file(s) failed to upload or verify and stay in the queue (details in the console).`
+				: toVerify.length
+					? 'Sync complete! All uploads verified.'
+					: 'Sync complete!',
+		);
 	} catch (error) {
 		t.lastSyncError = error instanceof Error ? error.message : String(error);
 		new Notice('Sync failed. Check your connection and try again.');

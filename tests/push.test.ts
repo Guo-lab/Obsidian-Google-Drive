@@ -289,8 +289,11 @@ describe('push', () => {
 			return;
 		}
 		if (scenario === 'failure') {
+			// One failed file stays queued; the rest of the push still completes.
 			expect((plugin.settings.operations as Record<string, string>)[created.path]).toBe('create');
-			expect(plugin.endSync).not.toHaveBeenCalled();
+			expect(drive.updateFile).toHaveBeenCalledTimes(1);
+			expect(plugin.settings.operations).toEqual({ [created.path]: 'create' });
+			expect(plugin.endSync).toHaveBeenCalledWith(syncNotice, false);
 			return;
 		}
 
