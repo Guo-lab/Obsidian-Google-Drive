@@ -114,21 +114,51 @@ describe('Drive batch deletion', () => {
 		expect(secondBody.match(/^DELETE /gm)).toHaveLength(1);
 	});
 
-	it('fails when any nested deletion fails', async () => {
-		requestUrl.mockResolvedValueOnce({
-			status: 200,
-			headers: {},
-			arrayBuffer: new ArrayBuffer(0),
-			json: {},
-			text: ['HTTP/1.1 204 No Content', 'HTTP/1.1 404 Not Found'].join(
-				'\r\n',
-			),
-		});
+	const batchResponse = (...statusLines: string[]) => ({
+		status: 200,
+		headers: {},
+		arrayBuffer: new ArrayBuffer(0),
+		json: {},
+		text: statusLines.map((line) => `HTTP/1.1 ${line}`).join('\r\n'),
+	});
+
+	it('treats a file that is already gone as deleted', async () => {
+		requestUrl.mockResolvedValueOnce(batchResponse('204 No Content', '404 Not Found'));
 		const drive = getDriveClient(createPlugin());
 
-		await expect(
-			drive.batchDelete(['file-1', 'missing-file']),
-		).resolves.toBeUndefined();
+		await expect(drive.batchDelete(['file-1', 'missing-file'], 0)).resolves.toBe(true);
+		expect(requestUrl).toHaveBeenCalledTimes(1);
+	});
+
+	it('retries only the deletions that hit a rate limit', async () => {
+		requestUrl
+			.mockResolvedValueOnce(batchResponse('204 No Content', '403 Forbidden', '429 Too Many Requests'))
+			.mockResolvedValueOnce(batchResponse('204 No Content', '204 No Content'));
+		const drive = getDriveClient(createPlugin());
+
+		await expect(drive.batchDelete(['file-1', 'file-2', 'file-3'], 0)).resolves.toBe(true);
+
+		const retry = requestUrl.mock.calls[1]?.[0] as { body: string };
+		expect(requestUrl).toHaveBeenCalledTimes(2);
+		expect(retry.body).not.toContain('DELETE /drive/v3/files/file-1 ');
+		expect(retry.body).toContain('DELETE /drive/v3/files/file-2 ');
+		expect(retry.body).toContain('DELETE /drive/v3/files/file-3 ');
+	});
+
+	it('gives up when a deletion keeps failing', async () => {
+		requestUrl.mockResolvedValue(batchResponse('500 Internal Server Error'));
+		const drive = getDriveClient(createPlugin());
+
+		await expect(drive.batchDelete(['file-1'], 0)).resolves.toBeUndefined();
+		expect(requestUrl).toHaveBeenCalledTimes(5);
+	});
+
+	it('fails at once on an error that a retry cannot fix', async () => {
+		requestUrl.mockResolvedValueOnce(batchResponse('204 No Content', '400 Bad Request'));
+		const drive = getDriveClient(createPlugin());
+
+		await expect(drive.batchDelete(['file-1', 'bad-file'], 0)).resolves.toBeUndefined();
+		expect(requestUrl).toHaveBeenCalledTimes(1);
 	});
 });
 

@@ -420,11 +420,16 @@ export const getDriveClient = (t: ObsidianGoogleDrive) => {
 		}));
 	};
 
-	const batchDelete = async (ids: string[]) => {
+	/**
+	 * Permanently deletes files in batches of 100. A file that is already gone
+	 * (404/410, for example a child of a folder deleted earlier in the same
+	 * push) counts as deleted. Rate-limit and server errors are retried with a
+	 * growing delay; any other failure makes the whole call fail.
+	 */
+	const batchDelete = async (ids: string[], retryDelayMs = 1000) => {
 		if (!ids.length) return true;
 
-		for (let offset = 0; offset < ids.length; offset += 100) {
-			const batch = ids.slice(offset, offset + 100);
+		const sendBatch = async (batch: string[]) => {
 			const boundary = `batch_${crypto.randomUUID()}`;
 			const body =
 				batch
@@ -432,7 +437,7 @@ export const getDriveClient = (t: ObsidianGoogleDrive) => {
 						[
 							`--${boundary}`,
 							'Content-Type: application/http',
-							`Content-ID: <request_${offset + index + 1}>`,
+							`Content-ID: <request_${index + 1}>`,
 							'',
 							`DELETE /drive/v3/files/${fileId} HTTP/1.1`,
 							'',
@@ -454,11 +459,32 @@ export const getDriveClient = (t: ObsidianGoogleDrive) => {
 				result.matchAll(/HTTP\/1\.1 (\d{3})/g),
 				(match) => Number(match[1]),
 			);
-			if (
-				statuses.length !== batch.length ||
-				statuses.some((status) => status < 200 || status >= 300)
-			) {
-				return;
+			if (statuses.length !== batch.length) return;
+			return statuses;
+		};
+
+		const gone = (status: number) =>
+			(status >= 200 && status < 300) || status === 404 || status === 410;
+		const retryable = (status: number) =>
+			status === 403 || status === 429 || status >= 500;
+
+		for (let offset = 0; offset < ids.length; offset += 100) {
+			let batch = ids.slice(offset, offset + 100);
+			for (let attempt = 0; batch.length; attempt++) {
+				const statuses = await sendBatch(batch);
+				if (!statuses) return;
+				const remaining = batch.filter((_, index) => !gone(statuses[index]!));
+				if (remaining.some((_, index) => {
+					const status = statuses[batch.indexOf(remaining[index]!)]!;
+					return !retryable(status);
+				})) {
+					return;
+				}
+				if (remaining.length && attempt >= 4) return;
+				batch = remaining;
+				if (batch.length && retryDelayMs > 0) {
+					await new Promise((resolve) => window.setTimeout(resolve, retryDelayMs * 2 ** attempt));
+				}
 			}
 		}
 		return true;
