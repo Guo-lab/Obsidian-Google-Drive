@@ -230,7 +230,8 @@ describe('push treats the local vault as authoritative', () => {
 		await push(plugin as never, true);
 
 		expect(drive.uploadFile).toHaveBeenCalledTimes(2);
-		expect(drive.getChecksum).toHaveBeenCalledTimes(1);
+		// Two uploads are checked one by one, with no listing of the whole vault.
+		expect(drive.getChecksum).toHaveBeenCalledTimes(2);
 		expect(plugin.settings.operations).toEqual({ 'bad.md': 'modify' });
 		expect(plugin.endSync).toHaveBeenCalled();
 		expect(notices.some((notice) => notice.includes('1 file(s) failed'))).toBe(true);

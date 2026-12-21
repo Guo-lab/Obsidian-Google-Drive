@@ -279,6 +279,20 @@ export const push = async (
 
 	const { vault } = t.app;
 	const adapter = vault.adapter;
+	// A readable record of the last push, next to the plugin's data.
+	const writePushLog = async (lines: string[] | null) => {
+		try {
+			const dir = t.manifest?.dir;
+			if (!dir) return;
+			const logPath = `${dir}/push-errors.log`;
+			if (lines) await adapter.write(logPath, lines.join('\n') + '\n');
+			else if (await adapter.exists(logPath)) await adapter.remove(logPath);
+		} catch (error) {
+			console.error('Google Drive push: could not write push-errors.log', error);
+		}
+	};
+	const describeError = (error: unknown) =>
+		error instanceof Error ? `${error.name}: ${error.message}\n${error.stack ?? ''}` : String(error);
 
 	const proceed =
 		skipConfirmation ||
@@ -294,6 +308,7 @@ export const push = async (
 	try {
 		t.pushChangedPaths = changedDuringPush;
 		trackingPush = true;
+		await writePushLog([`Push started at ${new Date().toISOString()} and has not finished`]);
 		for (const [path, pending] of Object.entries(t.settings.pendingUploads)) {
 			if (isSyncIgnored(t, path, false) || !(vault.getFileByPath(path) instanceof TFile)) {
 				throw new Error('A pending upload requires its original, included local file');
@@ -394,6 +409,7 @@ export const push = async (
 		syncNotice.setMessage('Syncing (33%)');
 
 		const failed = new Map<string, unknown>();
+		const skipped: string[] = [];
 		const uploaded = new Map<string, { id: string; checksum?: string }>();
 		let lastSave = Date.now();
 		const saveProgress = async () => {
@@ -418,6 +434,7 @@ export const push = async (
 			if (changedDuringPush.has(path) || note.path !== path || vault.getFileByPath(path) !== note) {
 				changedDuringPush.add(path);
 				if (note.path !== path && vault.getFileByPath(note.path) === note) changedDuringPush.add(note.path);
+				skipped.push(path);
 				return;
 			}
 			const existingId = pathsToIds[path];
@@ -548,7 +565,9 @@ export const push = async (
 		const toVerify = [...uploaded].filter(([path, upload]) => upload.checksum && !failed.has(path));
 		if (toVerify.length) {
 			syncNotice.setMessage('Syncing: verifying uploads…');
-			const listing = await t.drive.searchFiles({ include: ['id', 'md5Checksum'] });
+			// A handful of uploads is cheaper to check one by one than through a
+			// listing of the whole vault.
+			const listing = toVerify.length > 25 ? await t.drive.searchFiles({ include: ['id', 'md5Checksum'] }) : [];
 			const remoteChecksums = new Map((listing ?? []).map((file) => [file.id, file.md5Checksum]));
 			for (const [path, upload] of toVerify) {
 				let remote = remoteChecksums.get(upload.id);
@@ -650,17 +669,25 @@ export const push = async (
 			if (!changedDuringPush.has(path)) delete t.settings.operations[path];
 		}
 
+		// Keep a readable record of what did not upload, next to the plugin's data.
+		await writePushLog(failed.size || skipped.length ? [
+			`Push at ${new Date().toISOString()}: ${failed.size} failed, ${skipped.length} skipped`,
+			...[...failed].map(([path, error]) => `FAILED  ${path}  |  ${describeError(error)}`),
+			...skipped.map((path) => `SKIPPED ${path}  |  changed while the push was running`),
+		] : null);
+
 		if (!(await t.endSync(syncNotice, false))) return;
 
 		new Notice(
 			failed.size
-				? `Sync finished, but ${failed.size} file(s) failed to upload or verify and stay in the queue (details in the console).`
+				? `Sync finished, but ${failed.size} file(s) failed to upload or verify and stay in the queue (see push-errors.log in the plugin folder).`
 				: toVerify.length
 					? 'Sync complete! All uploads verified.'
 					: 'Sync complete!',
 		);
 	} catch (error) {
 		t.lastSyncError = error instanceof Error ? error.message : String(error);
+		await writePushLog([`Push at ${new Date().toISOString()} stopped with an error`, describeError(error)]);
 		new Notice('Sync failed. Check your connection and try again.');
 		console.error('Google Drive push failed', error);
 	} finally {
