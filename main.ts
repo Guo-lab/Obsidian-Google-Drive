@@ -5,6 +5,7 @@ import { checkConnection, getDriveClient } from './helpers/drive';
 import { refreshAccessToken } from './helpers/requests';
 import { pull } from './helpers/pull';
 import { push } from './helpers/push';
+import { verifyAll } from './helpers/verify-all';
 import { reset } from './helpers/reset';
 import {
 	App,
@@ -108,6 +109,12 @@ export default class ObsidianGoogleDrive extends Plugin {
 			id: 'reset',
 			name: 'Reset local vault to Google Drive',
 			callback: () => reset(this),
+		});
+
+		this.addCommand({
+			id: 'verify-all',
+			name: 'Verify all files against Google Drive (MD5)',
+			callback: () => verifyAll(this),
 		});
 
 		this.addCommand({
